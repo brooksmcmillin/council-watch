@@ -209,6 +209,14 @@ Restart the local process or recreate the Compose container after changing mode
 or credentials. For a managed workload, have its deployment owner replace the
 workload. An HTTP health check alone does not verify the summarization route.
 
+### Turning historical backfill on or off
+
+Set `BACKFILL_YEARS=0` in the app's environment and restart the app to disable
+historical backfill. Set it back to `2` (or another positive number of prior
+years) and restart to re-enable it. The regular current-year scan continues
+in either case. Re-enabling backfill can send notifications for newly discovered
+or revised historical documents.
+
 ### Pointing it at a different city
 
 City display values and CivicPlus archive settings live in `CityConfig`

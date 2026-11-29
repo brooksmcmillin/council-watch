@@ -2,6 +2,7 @@
 
 import logging
 from datetime import UTC, datetime
+from threading import Lock
 
 from apscheduler.schedulers.background import BackgroundScheduler
 
@@ -9,6 +10,7 @@ from council_meetings.config import settings
 from council_meetings.diagnostics import log_memory
 
 logger = logging.getLogger(__name__)
+_pipeline_lock = Lock()
 
 
 def run_pipeline(years: list[int] | None = None) -> None:
@@ -17,6 +19,12 @@ def run_pipeline(years: list[int] | None = None) -> None:
     When ``years`` is given, those prior years are re-scraped via the AJAX
     backfill endpoint in addition to the current year.
     """
+    # APScheduler limits instances per job, not across the hourly and backfill jobs.
+    with _pipeline_lock:
+        _run_pipeline(years)
+
+
+def _run_pipeline(years: list[int] | None) -> None:
     logger.info("Pipeline starting%s", f" (backfill years={years})" if years else "")
 
     # 1. Scrape
