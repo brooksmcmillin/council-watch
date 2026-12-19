@@ -1,6 +1,6 @@
 import datetime as dt
 
-from sqlalchemy import JSON, Boolean, Date, DateTime, ForeignKey, Integer, Text, func
+from sqlalchemy import JSON, Boolean, Date, DateTime, ForeignKey, Integer, Text, false, func
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 
@@ -49,6 +49,7 @@ class Document(Base):
     summary_model: Mapped[str | None] = mapped_column(Text, nullable=True)
     # Fingerprint of the selected source declined by the summarization provider.
     summary_refused_hash: Mapped[str | None] = mapped_column(Text, nullable=True)
+    summary_failed: Mapped[bool] = mapped_column(Boolean, server_default=false(), nullable=False)
     summarized_at: Mapped[dt.datetime | None] = mapped_column(DateTime, nullable=True)
     # Set when the source PDF was re-fetched and found to differ from the
     # previously stored copy. Drives a "Revised" indicator in notifications.
@@ -102,3 +103,15 @@ class ScrapeLog(Base):
         Integer, server_default="0", default=0, nullable=False
     )
     errors: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class PipelineStage(Base):
+    __tablename__ = "pipeline_stage"
+
+    stage: Mapped[str] = mapped_column(Text, primary_key=True)
+    status: Mapped[str] = mapped_column(Text, nullable=False)
+    last_attempt_at: Mapped[dt.datetime] = mapped_column(DateTime, nullable=False)
+    last_success_at: Mapped[dt.datetime | None] = mapped_column(DateTime)
+    last_error_at: Mapped[dt.datetime | None] = mapped_column(DateTime)
+    last_error_class: Mapped[str | None] = mapped_column(Text)
+    eligible_pending: Mapped[int | None] = mapped_column(Integer)

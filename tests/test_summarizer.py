@@ -11,6 +11,7 @@ from anthropic.types import Message, TextBlock, ThinkingBlock
 from anthropic.types.beta import BetaMessage, BetaTextBlock, BetaThinkingBlock
 from pydantic import SecretStr
 from pypdf import PdfReader, PdfWriter
+from sqlalchemy.orm import Session, sessionmaker
 
 from council_meetings import summarizer
 from council_meetings.config import Settings, settings
@@ -187,8 +188,9 @@ def test_native_gateway_pdf_and_text_requests(
     ],
 )
 def test_invalid_gateway_configuration_does_not_use_provider_key(
-    monkeypatch: pytest.MonkeyPatch, url: str, key: str, error: str
+    monkeypatch: pytest.MonkeyPatch, db_session: Session, url: str, key: str, error: str
 ) -> None:
+    monkeypatch.setattr(summarizer, "SessionLocal", sessionmaker(bind=db_session.get_bind()))
     monkeypatch.setattr(settings, "llm_mode", "gateway")
     monkeypatch.setattr(settings, "llm_gateway_url", url)
     monkeypatch.setattr(settings, "llm_gateway_api_key", SecretStr(key))
@@ -203,8 +205,9 @@ def test_invalid_gateway_configuration_does_not_use_provider_key(
 
 @pytest.mark.parametrize("mode", [None, "direct"])
 def test_direct_mode_keeps_sdk_endpoint_resolution(
-    monkeypatch: pytest.MonkeyPatch, mode: str | None
+    monkeypatch: pytest.MonkeyPatch, db_session: Session, mode: str | None
 ) -> None:
+    monkeypatch.setattr(summarizer, "SessionLocal", sessionmaker(bind=db_session.get_bind()))
     if mode is None:
         monkeypatch.delenv("LLM_MODE", raising=False)
     else:
@@ -223,7 +226,7 @@ def test_direct_mode_keeps_sdk_endpoint_resolution(
         monkeypatch.setattr(summarizer, "settings", Settings(_env_file=None))
         with summarizer._summarization_client() as client:
             assert str(client.base_url).rstrip("/") == expected
-            assert client.api_key == "direct-fixture"
+            assert client.api_key == "direct-fixture"  # pragma: allowlist secret
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     monkeypatch.setattr(summarizer, "settings", Settings(_env_file=None))
     client_factory = MagicMock()

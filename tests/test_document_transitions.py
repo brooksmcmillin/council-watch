@@ -59,7 +59,7 @@ def test_transient_pdf_failure_preserves_archive_and_delivery_state(
                     data["agenda_html_url"],
                     pdf_url=data["agenda_url"],
                 )
-                == "unchanged"
+                == "retained_pdf"
             )
         state["status"] = 200
         assert (

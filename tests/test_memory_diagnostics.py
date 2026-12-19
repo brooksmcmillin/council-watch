@@ -1,12 +1,15 @@
 import logging
+from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from sqlalchemy.orm import Session, sessionmaker
 
 from council_meetings import diagnostics, notifier, scheduler, scraper, summarizer
 from council_meetings.config import settings
+from council_meetings.models import Document, Meeting
 
 
 def test_memory_log_allowlists_numeric_fields(
@@ -70,18 +73,22 @@ def test_pipeline_memory_stage_order(monkeypatch: pytest.MonkeyPatch, failed: bo
 
 
 @pytest.mark.parametrize("failed", [False, True])
-def test_document_memory_boundaries(monkeypatch: pytest.MonkeyPatch, failed: bool) -> None:
-    document = SimpleNamespace(
+def test_document_memory_boundaries(
+    monkeypatch: pytest.MonkeyPatch, db_session: Session, failed: bool
+) -> None:
+    db_session.add(
+        Meeting(id=7, date=date(2026, 11, 1), title="Council", civicplus_id="7", url_date_slug="7")
+    )
+    document = Document(
         id=42,
         meeting_id=7,
         doc_type="agenda",
-        pdf_path=None,
+        source_url="/agenda",
         text_content="source data",
-        summary_refused_hash=None,
     )
-    db = Mock()
-    db.query.return_value.filter.return_value.all.return_value = [document]
-    monkeypatch.setattr(summarizer, "SessionLocal", lambda: db)
+    db_session.add(document)
+    db_session.commit()
+    monkeypatch.setattr(summarizer, "SessionLocal", sessionmaker(bind=db_session.get_bind()))
     monkeypatch.setattr(settings, "llm_mode", "direct")
     monkeypatch.setattr(settings, "anthropic_api_key", "offline")
     text = (
@@ -98,11 +105,8 @@ def test_document_memory_boundaries(monkeypatch: pytest.MonkeyPatch, failed: boo
         "document.failed" if failed else "document.complete",
         42,
     )
-    db.close.assert_called_once_with()
-    if failed:
-        db.rollback.assert_called_once_with()
-    else:
-        db.commit.assert_called_once_with()
+    db_session.refresh(document)
+    assert document.summary_failed is failed
 
 
 @pytest.mark.asyncio

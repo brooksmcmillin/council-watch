@@ -51,7 +51,9 @@ def test_legacy_only_cycle_cannot_undo_portal_cutover(
     monkeypatch.setattr(city, "escribe_base_url", BASE)
     monkeypatch.setattr(scraper, "SessionLocal", sessionmaker(bind=db_session.get_bind()))
     monkeypatch.setattr(scraper, "fetch_current_year", lambda _: LEGACY)
-    monkeypatch.setattr(scraper, "fetch_year", lambda *_: "")
+    monkeypatch.setattr(
+        scraper, "fetch_year", lambda *_: '<span id="section10"><ul class="years"></ul></span>'
+    )
     real_client = scraper._client
 
     def respond(request: httpx.Request) -> httpx.Response:

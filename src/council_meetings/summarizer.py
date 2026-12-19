@@ -17,12 +17,21 @@ import httpx
 from anthropic.types import Message, TextBlock
 from anthropic.types.beta import BetaMessage, BetaTextBlock
 from pypdf import PdfReader, PdfWriter
+from pypdf.errors import PyPdfError
 from sqlalchemy import or_
+from sqlalchemy.orm import Session
 
-from council_meetings.config import city, settings
+from council_meetings.config import GatewayConfigurationError, city, settings
 from council_meetings.db import SessionLocal
 from council_meetings.diagnostics import log_memory
 from council_meetings.models import Document
+from council_meetings.pipeline_status import (
+    ErrorClass,
+    Stage,
+    begin_stage,
+    finish_stage,
+    pipeline_writer,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +65,10 @@ If the minutes are mostly procedural (closed session), note that briefly."""
 def _prompt_for(doc_type: str) -> str:
     template = AGENDA_PROMPT if doc_type == "agenda" else MINUTES_PROMPT
     return template.format(location=city.location)
+
+
+class SummarySourceError(ValueError):
+    """The local document cannot be summarized."""
 
 
 class SummaryRefusedError(ValueError):
@@ -247,7 +260,7 @@ def _split_pdf(path: Path, directory: Path, page_count: int) -> list[Path]:
 def _summarize_pdf_path(client: anthropic.Anthropic, path: Path, doc_type: str) -> str:
     page_count = _pdf_page_count(path)
     if not page_count:
-        raise ValueError("Cannot summarize a PDF with no pages")
+        raise SummarySourceError("Cannot summarize a PDF with no pages")
     if page_count <= 600:
         try:
             return _request_pdf(client, path, doc_type)
@@ -351,7 +364,10 @@ def summarize_text(text: str, doc_type: str) -> str:
 def _source_fingerprint(doc: Document) -> str:
     if doc.pdf_path:
         with Path(doc.pdf_path).open("rb") as source:
-            return "pdf:" + hashlib.file_digest(source, "sha256").hexdigest()
+            digest = hashlib.file_digest(source, "sha256").hexdigest()
+        if doc.pdf_hash is not None and doc.pdf_hash != digest:
+            raise SummarySourceError("Saved PDF differs from the recorded revision; scrape again")
+        return "pdf:" + digest
     if doc.text_content:
         return "html:" + hashlib.sha256(doc.text_content.encode()).hexdigest()
     raise ValueError("Document has no summarizable source")
@@ -359,101 +375,133 @@ def _source_fingerprint(doc: Document) -> str:
 
 def quarantine_refused_document(document_id: int) -> None:
     """Record an operator-confirmed refusal without any provider call or notification."""
-    with SessionLocal() as db:
+    db = SessionLocal()
+    with pipeline_writer(db), db:
         doc = db.get(Document, document_id)
         if doc is None or doc.summary is not None:
             raise ValueError("Expected an existing document without a summary")
         doc.summary_refused_hash = _source_fingerprint(doc)
+        doc.summary_failed = False
         db.commit()
         logger.info("Quarantined provider-refused document %d", document_id)
 
 
-def summarize_unsummarized() -> int:
-    """Find and summarize all documents that don't have summaries yet.
-
-    Returns the number of documents summarized.
-    """
-    if settings.summarization_route() is None:
-        logger.warning("ANTHROPIC_API_KEY not set, skipping summarization")
-        return 0
-
-    db = SessionLocal()
-    try:
-        docs = (
-            db.query(Document)
-            .filter(
-                Document.summary.is_(None),
-                or_(Document.pdf_path.isnot(None), Document.text_content.isnot(None)),
-            )
-            .all()
+def _summarize_documents(db: Session, configured: bool) -> tuple[int, int, ErrorClass | None]:
+    docs = (
+        db.query(Document)
+        .filter(
+            Document.summary.is_(None),
+            or_(Document.pdf_path != "", Document.text_content != ""),
         )
-
-        if not docs:
-            logger.info("No documents to summarize")
-            return 0
-
-        logger.info("Summarizing %d documents", len(docs))
-        count = 0
-        for doc in docs:
-            try:
-                if not doc.pdf_path and not doc.text_content:
-                    continue
+        .order_by(Document.id)
+        .all()
+    )
+    count = 0
+    pending = len(docs)
+    error = None
+    for doc in docs:
+        fingerprint = None
+        try:
+            if configured or doc.summary_refused_hash:
                 fingerprint = _source_fingerprint(doc)
-                if doc.summary_refused_hash == fingerprint:
-                    logger.info(
-                        "Skipping unchanged provider-refused document %d public_meeting=/meeting/%d",
-                        doc.id,
-                        doc.meeting_id,
-                    )
-                    continue
-                logger.info(
-                    "Summarizing document (id=%d, type=%s) public_meeting=/meeting/%d source=%s",
-                    doc.id,
-                    doc.doc_type,
-                    doc.meeting_id,
-                    "pdf" if doc.pdf_path else "html",
-                )
-                log_memory("document.start", doc.id)
-                try:
-                    if doc.pdf_path:
-                        summary = summarize_pdf(doc.pdf_path, doc.doc_type)
-                    elif doc.text_content:
-                        summary = summarize_text(doc.text_content, doc.doc_type)
-                    else:
-                        continue
-                except SummaryRefusedError:
-                    db.rollback()
-                    doc.summary_refused_hash = fingerprint
+            if fingerprint is not None and doc.summary_refused_hash == fingerprint:
+                pending -= 1
+                if doc.summary_failed:
+                    doc.summary_failed = False
                     db.commit()
-                    log_memory("document.failed", doc.id)
-                    logger.warning(
-                        "Quarantined provider-refused document %d public_meeting=/meeting/%d",
-                        doc.id,
-                        doc.meeting_id,
-                    )
-                    continue
-                doc.summary = summary
+                continue
+            if doc.summary_refused_hash is not None:
                 doc.summary_refused_hash = None
-                doc.summary_model = settings.summarization_model
-                doc.summarized_at = datetime.now(UTC)
-                db.commit()
-                count += 1
-                logger.info("Summarized document %d", doc.id)
-                log_memory("document.complete", doc.id)
-            except Exception as e:
-                db.rollback()
-                log_memory("document.failed", doc.id)
-                status = e.status_code if isinstance(e, anthropic.APIStatusError) else None
-                logger.error(
-                    "Failed to summarize document %d: %s (http_status=%s)",
-                    doc.id,
-                    type(e).__name__,
-                    status,
+                if not configured:
+                    db.commit()
+            if not configured:
+                continue
+            logger.info(
+                "Summarizing document (id=%d, type=%s) public_meeting=/meeting/%d source=%s",
+                doc.id,
+                doc.doc_type,
+                doc.meeting_id,
+                "pdf" if doc.pdf_path else "html",
+            )
+            log_memory("document.start", doc.id)
+            summary = (
+                summarize_pdf(doc.pdf_path, doc.doc_type)
+                if doc.pdf_path
+                else summarize_text(doc.text_content or "", doc.doc_type)
+            )
+        except SummaryRefusedError:
+            assert fingerprint is not None
+            doc.summary_refused_hash = fingerprint
+            doc.summary_failed = False
+            db.commit()
+            pending -= 1
+            error = error or ErrorClass.PROVIDER_REFUSAL
+            log_memory("document.failed", doc.id)
+            logger.warning(
+                "Quarantined provider-refused document %d public_meeting=/meeting/%d",
+                doc.id,
+                doc.meeting_id,
+            )
+        except Exception as exc:
+            if not configured:
+                # An unreadable quarantined input can't be confirmed unchanged.
+                continue
+            if error is None or error == ErrorClass.PROVIDER_REFUSAL:
+                error = (
+                    ErrorClass.SUMMARY_SOURCE
+                    if isinstance(exc, (OSError, PyPdfError, SummarySourceError))
+                    or fingerprint is None
+                    else ErrorClass.PROVIDER_ERROR
                 )
+            doc.summary_failed = True
+            db.commit()
+            log_memory("document.failed", doc.id)
+            status = exc.status_code if isinstance(exc, anthropic.APIStatusError) else None
+            logger.error(
+                "Failed to summarize document %d: %s (http_status=%s)",
+                doc.id,
+                type(exc).__name__,
+                status,
+            )
+        else:
+            doc.summary = summary
+            doc.summary_refused_hash = None
+            doc.summary_failed = False
+            doc.summary_model = settings.summarization_model
+            doc.summarized_at = datetime.now(UTC)
+            db.commit()
+            count += 1
+            pending -= 1
+            logger.info("Summarized document %d", doc.id)
+            log_memory("document.complete", doc.id)
+    return count, pending, error
 
+
+def summarize_unsummarized() -> int:
+    """Summarize eligible documents and persist the outcome, including no-op scans."""
+    db = SessionLocal()
+    with pipeline_writer(db), db:
+        stage = begin_stage(db, Stage.SUMMARY)
+        configuration_error = None
+        try:
+            try:
+                configured = settings.summarization_route() is not None
+            except GatewayConfigurationError as exc:
+                configuration_error = exc
+                configured = False
+            count, pending, error = _summarize_documents(db, configured)
+        except Exception:
+            db.rollback()
+            finish_stage(db, stage, ErrorClass.SUMMARY_INTERNAL)
+            raise
+        if not configured:
+            error = ErrorClass.SUMMARY_CONFIGURATION
+        finish_stage(db, stage, error, eligible_pending=pending)
+        if configuration_error is not None:
+            raise configuration_error
+        if not configured:
+            logger.warning("ANTHROPIC_API_KEY not set, skipping summarization")
         return count
-    finally:
-        db.close()
 
 
 def main() -> None:
