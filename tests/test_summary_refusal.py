@@ -10,7 +10,8 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from council_meetings import notifier, summarizer
 from council_meetings.config import settings
-from council_meetings.models import Document, Meeting
+from council_meetings.models import Document, Meeting, PipelineStage
+from council_meetings.pipeline_status import Stage
 
 
 @pytest.fixture
@@ -83,10 +84,19 @@ def test_refusal_survives_restart_without_blocking_other_documents(
     assert completed.summary == "Keep published summary"
     assert completed.notified_email and completed.notified_bluesky
     assert completed.email_delivered_to == ["delivered@example.test"]
+    stage = db_session.get(PipelineStage, Stage.SUMMARY)
+    assert stage is not None
+    assert stage.status == "failed"
+    assert stage.last_error_class == "provider_refusal"
+    assert stage.eligible_pending == 0
     calls = (refused.call_count, text.call_count)
     monkeypatch.setattr(settings, "summarization_model", "another-model")
     assert summarizer.summarize_unsummarized() == 0  # new DB session, same persisted marker
     assert (refused.call_count, text.call_count) == calls
+    db_session.refresh(stage)
+    assert stage.status == "succeeded"
+    assert stage.eligible_pending == 0
+    assert stage.last_error_class == "provider_refusal"
 
 
 @pytest.mark.parametrize(

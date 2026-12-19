@@ -65,7 +65,7 @@ SQLite (`data/council.db`, schema managed by Alembic) with PDFs on disk under
 
 ### Routes
 
-`/` (recent meetings), `/meeting/{id}`, `/about`, `/health`, and the subscription
+`/` (recent meetings), `/meeting/{id}`, `/about`, `/health`, `/health/pipeline`, and the subscription
 flow: `/subscribe`, `/confirm/{token}`, `/unsubscribe/{token}`. Email signup is
 **confirmed opt-in** — opening the email link displays a form; the address receives
 summaries only after submitting its confirmation button. GET and POST confirmation
@@ -258,6 +258,60 @@ synced from Bitwarden Secrets Manager via external-secrets into a
 Design notes and background live on the internal wiki page
 [Campbell Council Meeting Monitor — Design](https://nexus.brooksmcmillin.com/wiki/council-meeting-monitor-design)
 (not publicly accessible).
+
+### Pipeline status
+
+`GET /health` is an HTTP liveness check only. `GET /health/pipeline` returns the
+last recorded `scrape` and `summary` stage results from SQLite without contacting
+upstream services. It returns HTTP 200 for a readable snapshot, even when a
+stage is degraded. Use the stage fields, not the HTTP response code, to monitor
+pipeline freshness. The endpoint exposes only statuses, UTC timestamps, a count,
+and fixed error classes—not logs, exception messages, configuration values,
+subscriber information, or document bodies.
+
+- `status` is `never_run`, `running`, `succeeded`, `failed`, or `unconfigured`.
+  `running` means an attempt started but has not recorded an outcome; after an
+  interruption it can remain until the next attempt. `last_attempt_at` and
+  `last_success_at` are separate. Compare their age with the configured scrape
+  cadence and allow for startup or a long-running batch. The endpoint does not
+  impose a staleness threshold or pronounce a deployment healthy.
+- A scrape with source or ingestion errors is `failed` even if it saved some
+  meetings. Likewise, a summary batch with failures is `failed` even if it
+  saved some summaries. An error-free scrape with nothing new or a configured
+  summary scan with no work counts as `succeeded`.
+- `summary.eligible_pending` is the remaining source-backed, unsummarized
+  count from the latest completed scan. It includes retryable failures but
+  excludes unchanged provider refusals; absent/empty saved sources are not
+  candidates. An unreadable expected input remains pending for repair. The
+  count is `null` before the first scan; it is not a live count during an attempt.
+  `scrape.eligible_pending` is always `null`.
+- `last_error_class` and `last_error_at` retain the most recent recorded error
+  even after recovery. `source_fetch` points to the source listing or parser;
+  `document_ingest` to reading or saving a meeting document; `scrape_internal`
+  to an unexpected scrape failure. `summary_configuration` indicates missing
+  direct credentials or invalid gateway configuration. `summary_source` points
+  to unreadable input; `provider_error` to a failed model request or unusable
+  response; `provider_refusal` to newly quarantined content; `summary_internal`
+  to a batch-level failure. When a summary batch has several errors, it reports
+  one representative class, preferring retryable failures over refusals.
+
+For an existing database, stop scheduling on the old app, prevent new old-version
+standalone invocations, and wait for in-flight writers to exit. Back up SQLite,
+apply `uv run alembic upgrade head` against that database, and verify the schema
+revision before starting the updated app and re-enabling standalone writers on the
+new version. Older writers do not take the new lock. The migration preserves
+existing meetings, summaries, and refusals; no historical success is inferred
+from legacy scrape logs. Browsing and links to the original documents do not
+depend on pipeline success. Scheduled
+and standalone scrape/summary writers sharing a file-backed database wait on a
+lock file beside it; do not remove that file while any writer is running.
+
+To roll back, stop the app and all standalone writers, wait for in-flight work
+to exit, and back up SQLite. Use the **newer** migration-capable image or checkout
+against the same database to run `uv run alembic downgrade b7c8d9e0f1a2` before
+starting the old image. The old migration graph cannot recognize the new schema
+revision on its own. Downgrading removes pipeline history and retryable failure
+markers but keeps meetings, summaries, existing refusals, and delivery state.
 
 ### Memory diagnostics
 

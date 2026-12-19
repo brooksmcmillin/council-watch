@@ -21,6 +21,13 @@ from council_meetings.db import SessionLocal
 from council_meetings.escribe import extract_document
 from council_meetings.escribe import fetch_meetings as fetch_escribe_meetings
 from council_meetings.models import Document, Meeting, ScrapeLog
+from council_meetings.pipeline_status import (
+    ErrorClass,
+    Stage,
+    begin_stage,
+    finish_stage,
+    pipeline_writer,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -74,7 +81,7 @@ def _parse_date_from_slug(slug: str) -> date | None:
         return None
 
 
-def parse_meetings_html(html: str) -> list[dict]:
+def parse_meetings_html(html: str, *, errors: list[str] | None = None) -> list[dict]:
     """Parse meeting entries from CivicPlus HTML.
 
     Returns list of dicts with keys:
@@ -82,8 +89,12 @@ def parse_meetings_html(html: str) -> list[dict]:
     """
     soup = BeautifulSoup(html, "html.parser")
     meetings: list[dict] = []
+    section = soup.find("span", id=f"section{city.category_id}")
+    if section is None and soup.find("span", id=re.compile(r"^section\d+$")) is not None:
+        raise ValueError("CivicPlus response does not contain the configured category")
+    headings = (section or soup).find_all("h3", class_="noMargin")
 
-    for h3 in soup.find_all("h3", class_="noMargin"):
+    for h3 in headings:
         h3_id = str(h3.get("id", ""))
         # h3 id is like "h409162025-3145"
         slug_match = SLUG_RE.search(h3_id)
@@ -136,6 +147,10 @@ def parse_meetings_html(html: str) -> list[dict]:
             }
         )
 
+    if not meetings and (headings or section is None or section.select_one("ul.years") is None):
+        raise ValueError("Unrecognized CivicPlus agenda listing")
+    if errors is not None and len(meetings) < len(headings):
+        errors.append("Malformed meeting rows in CivicPlus listing")
     return meetings
 
 
@@ -175,6 +190,8 @@ def download_pdf(client: httpx.Client, relative_url: str, dest_path: Path) -> tu
                     output.write(chunk)
                     digest.update(chunk)
                     size += len(chunk)
+        if not size:
+            raise httpx.HTTPError("Empty PDF response")
         temp_path.replace(dest_path)
     except BaseException:
         temp_path.unlink(missing_ok=True)
@@ -242,6 +259,18 @@ def upsert_meeting(db: Session, data: dict) -> tuple[Meeting, bool]:
     return meeting, True
 
 
+def _local_pdf_matches(doc: Document, path: Path) -> bool:
+    saved_at = (doc.revised_at or doc.created_at).replace(tzinfo=UTC)
+    try:
+        # A file not older than the DB revision may be an interrupted replacement.
+        if datetime.fromtimestamp(path.stat().st_mtime, UTC) < saved_at:
+            return True
+        with path.open("rb") as source:
+            return hashlib.file_digest(source, "sha256").hexdigest() == doc.pdf_hash
+    except OSError:
+        return False
+
+
 def ensure_document(
     db: Session,
     client: httpx.Client,
@@ -255,7 +284,8 @@ def ensure_document(
     ``Content-Length`` pre-check is issued first: when the server-reported size
     matches the stored ``pdf_size`` and the local PDF exists, the source is
     assumed unchanged and the full download (which can be 100+ MB for agenda
-    packets) is skipped. Otherwise the
+    packets) is skipped. Recheck the local hash if the file is not older than the
+    saved revision, since an interrupted write can leave them out of sync. Otherwise the
     PDF is re-downloaded and its SHA-256 compared against the stored ``pdf_hash``
     so that revisions published on the city side are detected. When a source PDF
     has changed, the stored file is replaced and the summary + notification state
@@ -288,7 +318,9 @@ def ensure_document(
         and Path(existing.pdf_path).is_file()
     ):
         remote_size = head_content_length(client, source_url)
-        if remote_size is not None and remote_size == existing.pdf_size:
+        if remote_size == existing.pdf_size and _local_pdf_matches(
+            existing, Path(existing.pdf_path)
+        ):
             logger.debug(
                 "Skipping unchanged %s for %s (size %d)", doc_type, meeting.title, remote_size
             )
@@ -354,6 +386,8 @@ def ensure_document(
 def _clear_summary(doc: Document) -> None:
     doc.summary = None
     doc.summary_model = None
+    doc.summary_failed = False
+    doc.summary_refused_hash = None
     doc.summarized_at = None
     doc.notified_email = False
     doc.email_delivered_to = []
@@ -377,7 +411,7 @@ def ensure_html_document(
         and existing.pdf_path
         and Path(existing.pdf_path).is_file()
     ):
-        return "unchanged"
+        return "retained_pdf"
     response = client.get(source_url)
     response.raise_for_status()
     text = extract_document(response.text)
@@ -404,6 +438,12 @@ def ensure_html_document(
 
 def scrape_meetings(years: list[int] | None = None) -> ScrapeLog:
     """Run a full scrape cycle. Returns the ScrapeLog entry."""
+    db = SessionLocal()
+    with pipeline_writer(db), db:
+        return _scrape_meetings(db, years)
+
+
+def _scrape_meetings(db: Session, years: list[int] | None) -> ScrapeLog:
     log = ScrapeLog(
         started_at=datetime.now(UTC),
         meetings_found=0,
@@ -412,28 +452,23 @@ def scrape_meetings(years: list[int] | None = None) -> ScrapeLog:
     )
     errors: list[str] = []
 
-    db = SessionLocal()
     client: httpx.Client | None = None
+    stage = None
     try:
+        stage = begin_stage(db, Stage.SCRAPE)
         client = _client()
 
-        # Fetch HTML
-        html_pages: list[str] = []
+        all_meetings: list[dict] = []
         try:
-            html_pages.append(fetch_current_year(client))
-        except httpx.HTTPError as e:
-            errors.append(f"Failed to fetch current year: {e}")
+            all_meetings.extend(parse_meetings_html(fetch_current_year(client), errors=errors))
+        except (httpx.HTTPError, ValueError) as e:
+            errors.append(f"Failed to fetch or parse current year: {e}")
 
         for year in years or []:
             try:
-                html_pages.append(fetch_year(client, year))
-            except httpx.HTTPError as e:
-                errors.append(f"Failed to fetch year {year}: {e}")
-
-        # Parse all pages
-        all_meetings: list[dict] = []
-        for html in html_pages:
-            all_meetings.extend(parse_meetings_html(html))
+                all_meetings.extend(parse_meetings_html(fetch_year(client, year), errors=errors))
+            except (httpx.HTTPError, ValueError) as e:
+                errors.append(f"Failed to fetch or parse year {year}: {e}")
 
         if city.escribe_url:
             # Current-source records take precedence at the archive overlap.
@@ -441,6 +476,8 @@ def scrape_meetings(years: list[int] | None = None) -> ScrapeLog:
                 client, city.escribe_url, {datetime.now(UTC).year, *(years or [])}, errors
             )
             all_meetings = current + all_meetings
+
+        source_failed = bool(errors)
 
         # Deduplicate by civicplus_id (prefer first occurrence)
         seen: set[str] = set()
@@ -494,6 +531,10 @@ def scrape_meetings(years: list[int] | None = None) -> ScrapeLog:
                         errors.append(
                             f"No readable {doc_type} for {data['civicplus_id']} (PDF={pdf_url}, HTML={html_url})"
                         )
+                    elif status == "retained_pdf":
+                        errors.append(
+                            f"Failed to refresh {doc_type} for {data['civicplus_id']}; retained saved PDF"
+                        )
                     elif status == "created":
                         new_docs += 1
                     elif status == "revised":
@@ -511,25 +552,30 @@ def scrape_meetings(years: list[int] | None = None) -> ScrapeLog:
         log.finished_at = datetime.now(UTC)
         log.errors = "\n".join(errors) if errors else None
 
+        error = ErrorClass.SOURCE_FETCH if source_failed else None
+        if error is None and errors:
+            error = ErrorClass.DOCUMENT_INGEST
         db.add(log)
-        db.commit()
+        finish_stage(db, stage, error)
         # Commit expires columns; reload them before returning a detached result.
         db.refresh(log)
         db.expunge(log)
 
     except Exception as e:
+        db.rollback()
+        if stage is None:
+            raise
         logger.exception("Scrape failed")
         log.errors = str(e)
         log.finished_at = datetime.now(UTC)
         try:
             db.add(log)
-            db.commit()
+            finish_stage(db, stage, ErrorClass.SCRAPE_INTERNAL)
             db.refresh(log)
             db.expunge(log)
         except Exception:
             db.rollback()
     finally:
-        db.close()
         if client is not None:
             client.close()
 

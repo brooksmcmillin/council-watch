@@ -216,7 +216,10 @@ def test_http11_gateway_headers_are_not_logged(
     assert not any(record.name == "httpcore.http11" for record in caplog.records)
 
 
-def test_missing_key_never_calls_html_api(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_missing_key_never_calls_html_api(
+    monkeypatch: pytest.MonkeyPatch, db_session: Session
+) -> None:
+    monkeypatch.setattr(summarizer, "SessionLocal", sessionmaker(bind=db_session.get_bind()))
     monkeypatch.setattr(settings, "llm_mode", "direct")
     monkeypatch.setattr(settings, "anthropic_api_key", "")
     api = Mock()

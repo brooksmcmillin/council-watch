@@ -5,17 +5,18 @@ from contextlib import asynccontextmanager
 from ipaddress import ip_address
 from pathlib import Path
 
-from fastapi import Depends, FastAPI, Form, Request
+from fastapi import Depends, FastAPI, Form, Request, Response
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from sqlalchemy.orm import Session
 
 from council_meetings import subscriptions
-from council_meetings.config import city, settings
+from council_meetings.config import GatewayConfigurationError, city, settings
 from council_meetings.db import get_db, init_db
 from council_meetings.models import Document, Meeting
 from council_meetings.notifier import send_confirmation_email
+from council_meetings.pipeline_status import Stage, stage_status
 from council_meetings.rate_limit import RateLimiter
 
 logger = logging.getLogger(__name__)
@@ -118,6 +119,10 @@ def meeting_detail(meeting_id: int, request: Request, db: Session = Depends(get_
 
     agenda_doc = db.query(Document).filter_by(meeting_id=meeting.id, doc_type="agenda").first()
     minutes_doc = db.query(Document).filter_by(meeting_id=meeting.id, doc_type="minutes").first()
+    try:
+        summaries_configured = settings.summarization_route() is not None
+    except GatewayConfigurationError:
+        summaries_configured = False
 
     return templates.TemplateResponse(
         request,
@@ -127,6 +132,7 @@ def meeting_detail(meeting_id: int, request: Request, db: Session = Depends(get_
             "agenda": agenda_doc,
             "minutes": minutes_doc,
             "base_url": BASE_URL,
+            "summaries_configured": summaries_configured,
         },
     )
 
@@ -270,3 +276,9 @@ def about(request: Request):
 @app.get("/health")
 def health():
     return {"status": "ok"}
+
+
+@app.get("/health/pipeline")
+def pipeline_health(response: Response, db: Session = Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
+    return {stage.value: stage_status(db, stage) for stage in Stage}

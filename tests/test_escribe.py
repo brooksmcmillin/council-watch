@@ -168,7 +168,7 @@ def test_scrape_persists_fallback_and_reuses_archive_identity(
             )
         if request.url.path.endswith("Meeting.aspx"):
             return httpx.Response(200, text=revision[0])
-        return httpx.Response(200, text="")
+        return httpx.Response(200, text='<span id="section10"><ul class="years"></ul></span>')
 
     monkeypatch.setattr(
         scraper, "_client", lambda: httpx.Client(transport=httpx.MockTransport(respond))

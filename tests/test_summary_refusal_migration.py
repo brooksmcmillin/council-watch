@@ -26,7 +26,7 @@ def test_refusal_migration_preserves_summary_and_delivery_state(tmp_path: Path) 
             (68,35,'minutes','/minutes','Published summary',1,1,'["delivered@example.test"]')
         """)
         )
-    command.upgrade(config, "head")
+    command.upgrade(config, "b7c8d9e0f1a2")  # pragma: allowlist secret
     with engine.begin() as connection:
         before = connection.execute(
             text(
@@ -39,6 +39,34 @@ def test_refusal_migration_preserves_summary_and_delivery_state(tmp_path: Path) 
         ]
         connection.execute(
             text("UPDATE documents SET summary_refused_hash='pdf:fixture' WHERE id=67")
+        )
+    command.upgrade(config, "head")
+    assert "pipeline_stage" in inspect(engine).get_table_names()
+    with engine.connect() as connection:
+        assert connection.execute(
+            text("SELECT summary_refused_hash, summary_failed FROM documents ORDER BY id")
+        ).all() == [("pdf:fixture", 0), (None, 0)]
+        assert connection.execute(text("SELECT count(*) FROM pipeline_stage")).scalar() == 0
+        assert (
+            connection.execute(
+                text(
+                    "SELECT id,summary,notified_email,notified_bluesky,email_delivered_to FROM documents ORDER BY id"
+                )
+            ).all()
+            == before
+        )
+    command.downgrade(config, "b7c8d9e0f1a2")  # pragma: allowlist secret
+    assert "pipeline_stage" not in inspect(engine).get_table_names()
+    assert "summary_failed" not in {c["name"] for c in inspect(engine).get_columns("documents")}
+    with engine.connect() as connection:
+        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar() == (
+            "b7c8d9e0f1a2"  # pragma: allowlist secret
+        )
+        assert (
+            connection.execute(
+                text("SELECT summary_refused_hash FROM documents WHERE id=67")
+            ).scalar()
+            == "pdf:fixture"
         )
     command.downgrade(config, "a6b7c8d9e0f1")  # pragma: allowlist secret
     assert "summary_refused_hash" not in {

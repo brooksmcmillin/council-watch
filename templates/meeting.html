@@ -37,14 +37,24 @@
     </section>
     {% endif %}
 
-    {% for doc, label in [(agenda, 'Agenda'), (minutes, 'Minutes')] %}
-    {% if doc and not doc.summary and doc.summary_refused_hash %}
+    {% for doc, source_url, label in [(agenda, meeting.agenda_url, 'Agenda'), (minutes, meeting.minutes_url, 'Minutes')] %}
+    {% if (doc or source_url) and not (doc and doc.summary) %}
+    {% if doc and doc.summary_refused_hash and not doc.summary_failed %}
     <p class="summary-unavailable">{{ label }} summary unavailable: the summarization provider declined this document. Automatic retries are paused for the unchanged source.</p>
+    {% elif not doc or not (doc.pdf_path or doc.text_content) %}
+    <p class="summary-unavailable">{{ label }} summary unavailable: no readable copy has been saved for summarization.</p>
+    {% elif not summaries_configured %}
+    <p class="summary-unavailable">{{ label }} summary unavailable: automatic summarization is not configured.</p>
+    {% elif doc.summary_failed %}
+    <p class="summary-unavailable">{{ label }} summary unavailable: the last attempt failed.</p>
+    {% else %}
+    <p class="summary-unavailable">{{ label }} summary pending. No completion time is available.</p>
+    {% endif %}
     {% endif %}
     {% endfor %}
 
-    {% if not (agenda and agenda.summary) and not (minutes and minutes.summary) and not (agenda and agenda.summary_refused_hash) and not (minutes and minutes.summary_refused_hash) %}
-    <p>No summaries available yet. Summaries are generated automatically and should appear soon.</p>
+    {% if not (agenda or minutes or meeting.agenda_url or meeting.minutes_url) %}
+    <p>No summaries available for this meeting.</p>
     {% endif %}
 </article>
 

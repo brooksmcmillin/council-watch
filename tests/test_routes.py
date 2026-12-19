@@ -112,7 +112,56 @@ def test_meeting_detail_without_summaries(client: TestClient, meeting_id: int) -
     response = client.get(f"/meeting/{meeting_id}")
     assert response.status_code == 200
     assert "Regular Council Meeting" in response.text
-    assert "No summaries available yet" in response.text
+    assert "No summaries available for this meeting" in response.text
+
+
+@pytest.mark.parametrize(
+    ("source", "configured", "failed", "expected"),
+    [
+        (None, True, False, "no readable copy has been saved"),
+        ("Public text", False, True, "automatic summarization is not configured"),
+        ("Public text", True, True, "the last attempt failed"),
+        ("Public text", True, False, "summary pending. No completion time is available"),
+    ],
+)
+def test_missing_agenda_summary_keeps_original_and_existing_minutes(
+    client: TestClient,
+    meeting_id: int,
+    monkeypatch: pytest.MonkeyPatch,
+    source: str | None,
+    configured: bool,
+    failed: bool,
+    expected: str,
+) -> None:
+    monkeypatch.setattr(main_module.settings, "llm_mode", "direct")
+    monkeypatch.setattr(main_module.settings, "anthropic_api_key", "offline" if configured else "")
+    for db in app.dependency_overrides[get_db]():
+        meeting = db.get(Meeting, meeting_id)
+        assert meeting is not None
+        meeting.agenda_url = "/agenda"
+        if source:
+            db.add(
+                Document(
+                    meeting_id=meeting_id,
+                    doc_type="agenda",
+                    source_url="/agenda",
+                    text_content=source,
+                    summary_failed=failed,
+                )
+            )
+        db.add(
+            Document(
+                meeting_id=meeting_id, doc_type="minutes", source_url="/minutes", summary="Saved"
+            )
+        )
+        db.commit()
+    response = client.get(f"/meeting/{meeting_id}")
+    assert response.status_code == 200
+    assert expected in response.text
+    assert "should appear soon" not in response.text
+    assert 'href="https://www.campbellca.gov/agenda"' in response.text
+    assert "Saved" in response.text
+    assert client.get("/").status_code == 200
 
 
 def test_homepage_lists_meeting(client: TestClient, meeting_id: int) -> None:
